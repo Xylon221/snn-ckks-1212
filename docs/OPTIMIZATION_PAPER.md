@@ -26,7 +26,7 @@ $$
 
 ![低深度 IF-SNN 立体网络模型结构图](figures/snn_network_architecture.png)
 
-*图 1 低深度 IF-SNN 网络模型结构图：（a）UltraLight-N8192（1-Conv + 2-Step IF + FC，depth=4）；（b）LowDepth-N16384（2-Conv + 2-Step IF + FC，depth=7）*
+*图 1 UltraLight-N8192 低深度 IF-SNN 立体网络模型结构图（含 2 步脉冲展开、膜电位充放电波形与多通道脉冲序列）*
 
 ![低深度 IF-SNN 模型结构与基于 OpenFHE CKKS 的密文推理全流程框架图](figures/snn_ckks_framework.png)
 

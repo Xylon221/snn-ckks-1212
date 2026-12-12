@@ -3,7 +3,7 @@ from PIL import Image, ImageDraw, ImageFont
 import math
 
 SCALE = 2
-W, H = 1800 * SCALE, 1060 * SCALE
+W, H = 1800 * SCALE, 820 * SCALE
 
 FONT_REG_PATH = "/mnt/c/Windows/Fonts/msyh.ttc"
 FONT_BOLD_PATH = "/mnt/c/Windows/Fonts/msyhbd.ttc"
@@ -21,6 +21,12 @@ def text_center(draw, cx, cy, text, fnt, fill="#0F172A"):
     bbox = draw.textbbox((0, 0), text, font=fnt)
     tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
     draw.text((s(cx) - tw / 2 - bbox[0], s(cy) - th / 2 - bbox[1]), text, font=fnt, fill=fill)
+
+
+def text_left(draw, x, cy, text, fnt, fill="#0F172A"):
+    bbox = draw.textbbox((0, 0), text, font=fnt)
+    th = bbox[3] - bbox[1]
+    draw.text((s(x) - bbox[0], s(cy) - th / 2 - bbox[1]), text, font=fnt, fill=fill)
 
 
 def multiline_center(draw, cx, cy, lines, fonts, fill="#0F172A", line_gap=5):
@@ -89,34 +95,35 @@ def draw_tensor_3d(
     outline="#1E293B",
     slices=0,
     grid=0,
+    spike_cells=None,
 ):
-    """Draw a 3D isometric-like cuboid representing a feature map tensor (C x H x W)."""
-    # Front face centered at (cx, cy)
     x0 = cx - face_w / 2
     y0 = cy - face_h / 2
     x1 = cx + face_w / 2
     y1 = cy + face_h / 2
-
-    # Offset for 3D depth (going up-right)
     dx, dy = depth_x, -depth_y
 
-    # Top face polygon
     top_poly = [(s(x0), s(y0)), (s(x0 + dx), s(y0 + dy)), (s(x1 + dx), s(y0 + dy)), (s(x1), s(y0))]
-    # Right side face polygon
     side_poly = [(s(x1), s(y0)), (s(x1 + dx), s(y0 + dy)), (s(x1 + dx), s(y1 + dy)), (s(x1), s(y1))]
-    # Front face rect
     front_poly = [(s(x0), s(y0)), (s(x1), s(y0)), (s(x1), s(y1)), (s(x0), s(y1))]
 
     draw.polygon(top_poly, fill=top_fill, outline=outline)
     draw.polygon(side_poly, fill=side_fill, outline=outline)
     draw.polygon(front_poly, fill=front_fill, outline=outline)
 
-    # Outline with crisp width
+    # Optional highlighted spike cells on the front face
+    if spike_cells and grid > 1:
+        cw = face_w / grid
+        ch = face_h / grid
+        for r, c in spike_cells:
+            rx0 = x0 + c * cw + 1
+            ry0 = y0 + r * ch + 1
+            draw.rectangle([s(rx0), s(ry0), s(rx0 + cw - 2), s(ry0 + ch - 2)], fill="#EA580C")
+
     lw = s(1.8)
     for poly in (top_poly, side_poly, front_poly):
         draw.line(poly + [poly[0]], fill=outline, width=lw)
 
-    # Channel slice lines along depth
     if slices > 1:
         for i in range(1, slices):
             t = i / slices
@@ -126,7 +133,6 @@ def draw_tensor_3d(
             draw.line([(s(sx0), s(sy0)), (s(sx1), s(sy1))], fill=outline, width=s(0.9))
             draw.line([(s(sx1), s(sy1)), (s(sx1), s(sy2))], fill=outline, width=s(0.9))
 
-    # Optional faint spatial grid on front face
     if grid > 1:
         for i in range(1, grid):
             gx = x0 + face_w * i / grid
@@ -147,20 +153,16 @@ def draw_tensor_3d(
 
 
 def draw_conv_projection(draw, src_box, dst_box, win_size=26, color="#DC2626"):
-    """Draw a 3x3 sliding window on src front face projecting to a point on dst front face."""
-    # Source 3x3 patch on upper-right area of src front face
     wx0 = src_box["cx"] - win_size * 0.2
     wy0 = src_box["cy"] - win_size * 0.7
     wx1 = wx0 + win_size
     wy1 = wy0 + win_size
     draw.rectangle([s(wx0), s(wy0), s(wx1), s(wy1)], fill="#FEE2E2", outline=color, width=s(1.8))
 
-    # Target point on dst front face
     tx = dst_box["x0"] + (dst_box["x1"] - dst_box["x0"]) * 0.32
     ty = dst_box["cy"] - (dst_box["y1"] - dst_box["y0"]) * 0.15
     draw.rectangle([s(tx - 4), s(ty - 4), s(tx + 4), s(ty + 4)], fill=color, outline=color)
 
-    # Dashed projection rays
     draw_dashed_line(draw, (wx1, wy0), (tx, ty), color=color, width=1.4, dash=5, gap=4)
     draw_dashed_line(draw, (wx1, wy1), (tx, ty), color=color, width=1.4, dash=5, gap=4)
 
@@ -176,310 +178,331 @@ def draw_fc_vector(draw, cx, cy, w, h, cells, fill="#E0E7FF", outline="#4338CA",
     return {"x0": x0, "y0": y0, "x1": x0 + w, "y1": y0 + h, "cx": cx, "cy": cy}
 
 
-def draw_panel_box(draw, xy, title_text, subtitle_text):
-    x0, y0, x1, y1 = [s(v) for v in xy]
-    draw.rounded_rectangle([x0, y0, x1, y1], radius=s(16), fill="#FAFBFD", outline="#CBD5E1", width=s(2))
-    pill(draw, xy[0] + 255, xy[1] + 28, 470, 32, title_text, fill="#1E3A5F", fnt=font(15.5, True))
-    text_center(draw, xy[2] - 320, xy[1] + 28, subtitle_text, font(13, True), fill="#475569")
+def draw_membrane_waveform(draw, box):
+    """Draw IF neuron membrane potential charging & soft-reset sawtooth waveform."""
+    x0, y0, x1, y1 = box
+    draw.rounded_rectangle([s(x0), s(y0), s(x1), s(y1)], radius=s(10), fill="#FFFFFF", outline="#D97706", width=s(1.6))
+    text_center(draw, (x0 + x1) / 2, y0 + 18, "IF 神经元膜电位充放电波形 v(t)", font(13, True), fill="#92400E")
+
+    # Axes
+    ax_x0, ax_x1 = x0 + 38, x1 - 22
+    ax_y1, ax_y0 = y1 - 46, y0 + 40
+    draw_arrow(draw, (ax_x0, ax_y1), (ax_x1, ax_y1), color="#475569", width=1.6, head=7)
+    draw_arrow(draw, (ax_x0, ax_y1), (ax_x0, ax_y0 - 4), color="#475569", width=1.6, head=7)
+    text_center(draw, ax_x0 - 16, ax_y0 + 2, "v(t)", font(11.5, True), fill="#475569")
+    text_center(draw, ax_x1 - 6, ax_y1 + 14, "t", font(11.5, True), fill="#475569")
+
+    # Threshold line Vth
+    vth_y = ax_y0 + 24
+    draw_dashed_line(draw, (ax_x0, vth_y), (ax_x1 - 12, vth_y), color="#DC2626", width=1.5, dash=5, gap=4)
+    text_left(draw, ax_x0 + 4, vth_y - 11, "阈值 Vth = 1.0", font(10.5, True), fill="#DC2626")
+
+    # Charging & Soft-reset waveform (T=2 steps)
+    span_x = ax_x1 - ax_x0 - 20
+    t0_x = ax_x0 + span_x * 0.42
+    t1_x = ax_x0 + span_x * 0.86
+    reset_y = ax_y1 - 24
+    peak0_y = vth_y - 8
+    peak1_y = vth_y - 12
+
+    pts = [
+        (ax_x0, ax_y1),
+        (t0_x, peak0_y),      # charge to fire at t=0
+        (t0_x + 4, reset_y),  # soft reset: v - s0
+        (t1_x, peak1_y),      # charge again to fire at t=1
+        (t1_x + 4, reset_y + 6),  # soft reset: v - s1
+    ]
+    for i in range(len(pts) - 1):
+        col = "#DC2626" if (i in (1, 3)) else "#2563EB"
+        draw.line([(s(pts[i][0]), s(pts[i][1])), (s(pts[i + 1][0]), s(pts[i + 1][1]))], fill=col, width=s(2.4))
+
+    # Peak fire dots
+    for px, py in ((t0_x, peak0_y), (t1_x, peak1_y)):
+        r = s(4)
+        draw.ellipse([s(px) - r, s(py) - r, s(px) + r, s(py) + r], fill="#DC2626", outline="#FFFFFF", width=s(1))
+
+    # Labels
+    text_center(draw, t0_x, ax_y1 + 12, "t=0", font(11, True), fill="#0F172A")
+    text_center(draw, t1_x, ax_y1 + 12, "t=1", font(11, True), fill="#0F172A")
+    text_left(draw, t0_x + 12, reset_y + 8, "软重置 (-s0)", font(10.5, True), fill="#DC2626")
+    text_center(draw, (x0 + x1) / 2, y1 - 12, "CKKS 近似发放：s(v) = (v + αc)² + βc", font(11, True), fill="#1E3A5F")
 
 
-def build_architecture_diagram(out_png: Path):
+def draw_spike_train(draw, box):
+    """Draw SNN vertical spike train impulses & rate decoding."""
+    x0, y0, x1, y1 = box
+    draw.rounded_rectangle([s(x0), s(y0), s(x1), s(y1)], radius=s(10), fill="#FFFFFF", outline="#D97706", width=s(1.6))
+    text_center(draw, (x0 + x1) / 2, y0 + 18, "脉冲序列输出 s[t] 与发放率解码", font(13, True), fill="#92400E")
+
+    # 3 neuron channel rows with vertical spike bars
+    row_labels = ["通道 c1", "通道 c2", "通道 c3"]
+    # (relative_x, height_ratio, is_strong)
+    spikes_per_row = [
+        [(0.22, 0.85, True), (0.34, 0.35, False), (0.68, 0.95, True), (0.80, 0.40, False)],
+        [(0.22, 0.30, False), (0.68, 0.90, True)],
+        [(0.22, 0.92, True), (0.50, 0.45, False), (0.68, 0.82, True)],
+    ]
+    tx0, tx1 = x0 + 68, x1 - 24
+    top_y = y0 + 48
+    row_gap = 34
+
+    # Vertical dashed markers for t=0 and t=1
+    t0_mx = tx0 + (tx1 - tx0) * 0.22
+    t1_mx = tx0 + (tx1 - tx0) * 0.68
+    draw_dashed_line(draw, (t0_mx, top_y - 8), (t0_mx, top_y + row_gap * 2 + 12), color="#F59E0B", width=1.1, dash=3, gap=3)
+    draw_dashed_line(draw, (t1_mx, top_y - 8), (t1_mx, top_y + row_gap * 2 + 12), color="#F59E0B", width=1.1, dash=3, gap=3)
+
+    for idx, (label, spikes) in enumerate(zip(row_labels, spikes_per_row)):
+        ry = top_y + idx * row_gap + 14
+        text_left(draw, x0 + 14, ry - 4, label, font(11, True), fill="#475569")
+        draw.line([(s(tx0), s(ry)), (s(tx1), s(ry))], fill="#94A3B8", width=s(1.4))
+        for rx, hr, strong in spikes:
+            sx = tx0 + (tx1 - tx0) * rx
+            sh = 24 * hr
+            col = "#EA580C" if strong else "#F59E0B"
+            lw = s(3.0 if strong else 2.0)
+            draw.line([(s(sx), s(ry)), (s(sx), s(ry - sh))], fill=col, width=lw)
+            r = s(3.2 if strong else 2.2)
+            draw.ellipse([s(sx) - r, s(ry - sh) - r, s(sx) + r, s(ry - sh) + r], fill=col)
+
+    text_center(draw, t0_mx, top_y + row_gap * 2 + 24, "t=0 (s0)", font(11, True), fill="#B45309")
+    text_center(draw, t1_mx, top_y + row_gap * 2 + 24, "t=1 (s1)", font(11, True), fill="#B45309")
+    text_center(draw, (x0 + x1) / 2, y1 - 11, "速率解码：A = (s0 + s1) / 2 （1/2 吸收至 FC 权重）", font(11, True), fill="#1E3A5F")
+
+
+def build_n8192_snn_diagram(out_png: Path):
     img = Image.new("RGB", (W, H), "#FFFFFF")
     draw = ImageDraw.Draw(img)
 
-    # =========================================================================
-    # PANEL (a): UltraLight-N8192 (1-Conv + 2-Step IF + FC, depth=4)
-    # =========================================================================
-    draw_panel_box(
+    # Outer academic panel
+    draw.rounded_rectangle([s(26), s(22), s(1774), s(798)], radius=s(16), fill="#FAFBFD", outline="#CBD5E1", width=s(2))
+    pill(
         draw,
-        (30, 24, 1770, 508),
-        "(a) UltraLight-N8192 网络结构（1-Conv + 2-Step IF + FC）",
-        "CKKS: N = 8192, depth = 4, 36/30 bit, BV KeySwitch  |  单批 140 ms (MNIST)",
+        300,
+        52,
+        510,
+        34,
+        "UltraLight-N8192 低深度 IF-SNN 网络模型结构",
+        fill="#1E3A5F",
+        fnt=font(16.5, True),
+    )
+    text_center(
+        draw,
+        1335,
+        52,
+        "CKKS 参数：N = 8192, slots = 4096, depth = 4, 36/30 bit, BV KeySwitch (128-bit 安全)",
+        font(13.5, True),
+        fill="#475569",
     )
 
-    cy_a = 275
-    # 1. Input Tensor
-    in_a = draw_tensor_3d(
-        draw, 145, cy_a, 124, 124, 16, 12, "#DBEAFE", "#EFF6FF", "#93C5FD", "#1D4ED8", slices=3, grid=6
+    cy = 270
+
+    # 1. Input Image Tensor X
+    in_box = draw_tensor_3d(
+        draw, 132, cy, 128, 128, 18, 13, "#DBEAFE", "#EFF6FF", "#93C5FD", "#1D4ED8", slices=3, grid=6
     )
     multiline_center(
         draw,
-        152,
-        405,
-        ["输入图像 X", "1×28×28 (MNIST/FMNIST)", "3×32×32 (CIFAR-10)"],
-        [font(15, True), font(12.5), font(12.5)],
-        ["#1E3A5F", "#334155", "#334155"],
+        140,
+        408,
+        ["输入图像 X", "1×28×28 (MNIST / FMNIST)", "3×32×32 (CIFAR-10)", "像素归一化 [0, 1]"],
+        [font(15, True), font(12.5), font(12.5), font(12)],
+        ["#1E3A5F", "#334155", "#334155", "#64748B"],
     )
 
-    # 2. Conv1 + BN output current I
-    conv1_a = draw_tensor_3d(
-        draw, 445, cy_a, 92, 92, 42, 28, "#CCFBF1", "#F0FDFA", "#5EEAD4", "#0F766E", slices=6, grid=4
+    # 2. Conv1 + BN -> Synaptic Current Tensor I
+    c1_box = draw_tensor_3d(
+        draw, 412, cy, 94, 94, 42, 28, "#CCFBF1", "#F0FDFA", "#5EEAD4", "#0F766E", slices=6, grid=4
     )
-    draw_conv_projection(draw, in_a, conv1_a, win_size=26, color="#DC2626")
+    draw_conv_projection(draw, in_box, c1_box, win_size=26, color="#DC2626")
     multiline_center(
         draw,
-        302,
-        152,
-        ["Conv1 (3×3, s=2, p=1)", "+ BN 融合 (0 额外深度)", "[Level 0 → 1]"],
-        [font(14, True), font(12.5), font(12.5, True)],
-        ["#0F766E", "#475569", "#0F766E"],
-    )
-    multiline_center(
-        draw,
-        462,
-        405,
-        ["输入电流特征图 I", "8×14×14 (MNIST/FMNIST)", "16×16×16 (CIFAR-10)"],
-        [font(15, True), font(12.5), font(12.5)],
-        ["#0F766E", "#334155", "#334155"],
-    )
-
-    # 3. 2-Step IF Spiking Dynamics Box (Expanded with 3D spike maps s0, s1)
-    draw.rounded_rectangle([s(585), s(118), s(1140), s(442)], radius=s(14), fill="#FFFBEB", outline="#D97706", width=s(2))
-    text_center(draw, 862, 142, "2 步无泄漏 IF 脉冲神经元（T=2, leak=1.0, 每通道配方二次激活）", font(14.5, True), fill="#B45309")
-
-    # s0 spike tensor
-    s0_a = draw_tensor_3d(
-        draw, 695, 255, 76, 76, 36, 24, "#FEF3C7", "#FFFBEB", "#FCD34D", "#B45309", slices=5, grid=4
+        282,
+        148,
+        ["Conv1 (3×3, s=2, p=1)", "+ BN 等价融合 (0 额外深度)", "直接编码 (Direct Coding)", "[Level 0 → 1]"],
+        [font(14, True), font(12.5), font(12), font(12.5, True)],
+        ["#0F766E", "#475569", "#64748B", "#0F766E"],
     )
     multiline_center(
         draw,
-        710,
-        345,
-        ["t = 0 脉冲图 s0", "s0 = (I + αc)² + βc", "[Level 1 → 2]"],
+        430,
+        408,
+        ["突触输入电流 I", "8×14×14 (MNIST / FMNIST)", "16×16×16 (CIFAR-10)", "恒定电流注入 IF 层"],
+        [font(15, True), font(12.5), font(12.5), font(12)],
+        ["#0F766E", "#334155", "#334155", "#64748B"],
+    )
+
+    # 3. Core SNN Block (Large focal box with 3D spike maps + waveform + spike train)
+    draw.rounded_rectangle([s(545), s(94), s(1225), s(696)], radius=s(14), fill="#FFFBEB", outline="#D97706", width=s(2.4))
+    pill(
+        draw,
+        885,
+        120,
+        540,
+        28,
+        "2 步无泄漏 IF 脉冲神经元层（T = 2, leak = 1.0）",
+        fill="#D97706",
+        fnt=font(14.5, True),
+    )
+
+    # 3a. Top half of SNN box: 3D Spike Feature Maps s0 -> Soft Reset -> s1
+    s0_box = draw_tensor_3d(
+        draw,
+        690,
+        255,
+        82,
+        82,
+        38,
+        25,
+        "#FEF3C7",
+        "#FFFBEB",
+        "#FCD34D",
+        "#B45309",
+        slices=5,
+        grid=4,
+        spike_cells=[(0, 1), (1, 2), (2, 0), (2, 2), (3, 1), (3, 3)],
+    )
+    multiline_center(
+        draw,
+        705,
+        354,
+        ["t = 0 脉冲特征图 s0", "s0 = (I + αc)² + βc", "[Level 1 → 2]"],
         [font(13.5, True), font(12.5), font(12, True)],
         ["#92400E", "#0F172A", "#D97706"],
     )
 
-    # soft reset arrow between s0 and s1
-    draw_arrow(draw, (775, 255), (890, 255), color="#B45309", width=2.4, head=9)
+    # Soft reset feedback arrow between s0 and s1
+    draw_arrow(draw, (780, 255), (955, 255), color="#DC2626", width=2.5, head=10)
     multiline_center(
         draw,
-        832,
-        218,
-        ["软重置 (0 Level)", "v1 = 2I - s0"],
-        [font(12, True), font(12.5, True)],
-        ["#B45309", "#0F172A"],
+        867,
+        214,
+        ["膜电位软重置反馈", "v1 = v0 - s0 + I", "(纯加减，0 Level)"],
+        [font(12.5, True), font(13, True), font(11.5)],
+        ["#DC2626", "#0F172A", "#92400E"],
     )
 
-    # s1 spike tensor
-    s1_a = draw_tensor_3d(
-        draw, 975, 255, 76, 76, 36, 24, "#FDE68A", "#FEF9C3", "#F59E0B", "#B45309", slices=5, grid=4
+    s1_box = draw_tensor_3d(
+        draw,
+        1040,
+        255,
+        82,
+        82,
+        38,
+        25,
+        "#FDE68A",
+        "#FEF9C3",
+        "#F59E0B",
+        "#B45309",
+        slices=5,
+        grid=4,
+        spike_cells=[(0, 2), (1, 0), (1, 3), (2, 1), (2, 3), (3, 0), (3, 2)],
     )
     multiline_center(
         draw,
-        990,
-        345,
-        ["t = 1 脉冲图 s1", "s1 = (v1 + αc)² + βc", "[Level 2 → 3]"],
+        1055,
+        354,
+        ["t = 1 脉冲特征图 s1", "s1 = (v1 + αc)² + βc", "[Level 2 → 3]"],
         [font(13.5, True), font(12.5), font(12, True)],
         ["#92400E", "#0F172A", "#D97706"],
     )
 
-    # Bottom sum badge inside IF
-    draw.rounded_rectangle([s(635), s(392), s(1090), s(426)], radius=s(8), fill="#FFFFFF", outline="#D97706", width=s(1.6))
-    text_center(draw, 862, 409, "时间步平均发放率：A = (s0 + s1) / 2   （1/2 系数吸收至 FC 权重）", font(13, True), fill="#78350F")
+    # Subtle separator dashed line between 3D spike tensors and SNN dynamics waveforms
+    draw_dashed_line(draw, (570, 412), (1200, 412), color="#F59E0B", width=1.4, dash=6, gap=4)
 
-    draw_arrow(draw, (538, cy_a), (583, cy_a), color="#1E293B", width=2.5)
+    # 3b. Bottom half of SNN box: Membrane potential waveform (left) + Spike train (right)
+    draw_membrane_waveform(draw, (570, 430, 875, 675))
+    draw_spike_train(draw, (898, 430, 1200, 675))
 
-    # 4. Output Spike-Rate Tensor A
-    act_a = draw_tensor_3d(
-        draw, 1255, cy_a, 86, 86, 40, 26, "#E0E7FF", "#EEF2FF", "#A5B4FC", "#4338CA", slices=6, grid=4
+    # Arrow from Conv1 current I into SNN box
+    draw_arrow(draw, (505, cy), (543, cy), color="#1E293B", width=2.6)
+
+    # 4. Rate-Decoded Spike Feature Tensor A
+    act_box = draw_tensor_3d(
+        draw, 1335, cy, 86, 86, 40, 26, "#E0E7FF", "#EEF2FF", "#A5B4FC", "#4338CA", slices=6, grid=4
     )
-    draw_arrow(draw, (1140, cy_a), (1208, cy_a), color="#1E293B", width=2.5)
+    draw_arrow(draw, (1225, cy), (1288, cy), color="#1E293B", width=2.6)
     multiline_center(
         draw,
-        1272,
-        405,
-        ["脉冲率特征图 A", "8×14×14 / 16×16×16", "（保留完整空间分辨率）"],
-        [font(14.5, True), font(12.5), font(12)],
-        ["#4338CA", "#334155", "#64748B"],
+        1352,
+        408,
+        ["平均发放率特征图 A", "A = (s0 + s1) / 2", "8×14×14 / 16×16×16", "（无池化，保空间信息）"],
+        [font(14.5, True), font(12.5, True), font(12.5), font(11.5)],
+        ["#4338CA", "#1E3A5F", "#334155", "#64748B"],
     )
 
-    # 5. Flatten + FC -> 1x10
-    fc_in_a = draw_fc_vector(draw, 1475, cy_a, 24, 185, 10, fill="#E0E7FF", outline="#4338CA")
-    fc_out_a = draw_fc_vector(draw, 1655, cy_a, 28, 150, 10, fill="#DCFCE7", outline="#15803D", highlight_idx=2)
+    # 5. Flatten + FC -> 1x10 Classification Output
+    fc_in = draw_fc_vector(draw, 1525, cy, 24, 190, 10, fill="#E0E7FF", outline="#4338CA")
+    fc_out = draw_fc_vector(draw, 1690, cy, 28, 154, 10, fill="#DCFCE7", outline="#15803D", highlight_idx=2)
 
-    # Connect A -> Flatten -> FC Out
-    draw_arrow(draw, (1345, cy_a), (1458, cy_a), color="#4338CA", width=2.2)
-    text_center(draw, 1400, cy_a - 18, "Flatten", font(12.5, True), fill="#4338CA")
+    draw_arrow(draw, (1428, cy), (1508, cy), color="#4338CA", width=2.3)
+    text_center(draw, 1468, cy - 18, "Flatten", font(12.5, True), fill="#4338CA")
 
-    # Dense FC lines (stylized clean lines)
-    for iy in (fc_in_a["y0"] + 12, cy_a - 35, cy_a + 35, fc_in_a["y1"] - 12):
-        for oy in (fc_out_a["y0"] + 10, cy_a, fc_out_a["y1"] - 10):
-            draw.line([(s(fc_in_a["x1"]), s(iy)), (s(fc_out_a["x0"]), s(oy))], fill="#94A3B8", width=s(1.0))
+    for iy in (fc_in["y0"] + 12, cy - 38, cy + 38, fc_in["y1"] - 12):
+        for oy in (fc_out["y0"] + 10, cy, fc_out["y1"] - 10):
+            draw.line([(s(fc_in["x1"]), s(iy)), (s(fc_out["x0"]), s(oy))], fill="#94A3B8", width=s(1.0))
 
     multiline_center(
         draw,
-        1565,
-        152,
-        ["Linear (FC)", "1568 / 4096 → 10", "[Level 3 → 4]"],
-        [font(14, True), font(12.5), font(12.5, True)],
-        ["#4338CA", "#475569", "#4338CA"],
+        1608,
+        148,
+        ["全连接读出 (FC)", "1568 / 4096 → 10", "已吸收 1/T 系数", "[Level 3 → 4]"],
+        [font(14, True), font(12.5), font(12), font(12.5, True)],
+        ["#4338CA", "#475569", "#64748B", "#4338CA"],
     )
     multiline_center(
         draw,
-        1655,
-        405,
-        ["10 类 Logit", "Argmax 输出", "MNIST: 97.23%"],
+        1690,
+        408,
+        ["10 类 Logit", "Argmax 预测", "明密文一致 100%"],
         [font(14.5, True), font(12.5), font(12.5, True)],
         ["#15803D", "#334155", "#15803D"],
     )
 
-    # =========================================================================
-    # PANEL (b): LowDepth-N16384 (2-Conv + 2-Step IF + FC, depth=7)
-    # =========================================================================
-    draw_panel_box(
-        draw,
-        (30, 540, 1770, 1036),
-        "(b) LowDepth-N16384 网络结构（2-Conv + 2-Step IF + FC）",
-        "CKKS: N = 16384, depth = 7, 40/32 bit, HYBRID KeySwitch  |  高精度双层卷积",
-    )
-
-    cy_b = 795
-
-    # 1. Input Tensor
-    in_b = draw_tensor_3d(
-        draw, 130, cy_b, 116, 116, 15, 11, "#DBEAFE", "#EFF6FF", "#93C5FD", "#1D4ED8", slices=3, grid=6
-    )
+    # Left & Right side legend/summary cards below non-SNN regions so layout feels balanced
+    draw.rounded_rectangle([s(52), s(495), s(505), s(696)], radius=s(12), fill="#F8FAFC", outline="#CBD5E1", width=s(1.5))
     multiline_center(
         draw,
-        136,
-        922,
-        ["输入图像 X", "1×28×28 / 3×32×32"],
-        [font(14.5, True), font(12.5)],
-        ["#1E3A5F", "#334155"],
+        278,
+        595,
+        [
+            "SNN 相对传统 CNN 的核心特征",
+            "• 时间维展开：单一卷积电流 I 在 T=2 步重复注入",
+            "• 内部状态演化：维护膜电位 v(t) 与软重置反馈",
+            "• 权重跨步共享：不增加卷积参数量，增强非线性",
+            "• 密文友好近似：以 1 Level 二次发放替代阶跃",
+        ],
+        [font(14, True), font(12.5), font(12.5), font(12.5), font(12.5)],
+        ["#1E3A5F", "#334155", "#334155", "#334155", "#0F766E"],
+        line_gap=10,
     )
 
-    # 2. Conv1+BN -> I1
-    c1_b = draw_tensor_3d(
-        draw, 375, cy_b, 86, 86, 36, 24, "#CCFBF1", "#F0FDFA", "#5EEAD4", "#0F766E", slices=5, grid=4
-    )
-    draw_conv_projection(draw, in_b, c1_b, win_size=24, color="#DC2626")
+    draw.rounded_rectangle([s(1265), s(495), s(1748), s(696)], radius=s(12), fill="#F0FDF4", outline="#86EFAC", width=s(1.5))
     multiline_center(
         draw,
-        260,
-        665,
-        ["Conv1 (3×3, s=2)", "+ BN 融合", "[Level 0 → 1]"],
-        [font(13.5, True), font(12), font(12, True)],
-        ["#0F766E", "#475569", "#0F766E"],
-    )
-    multiline_center(
-        draw,
-        390,
-        922,
-        ["电流特征图 I1", "8×14×14 / 16×16×16"],
-        [font(14, True), font(12.5)],
-        ["#0F766E", "#334155"],
-    )
-
-    # 3. IF1 (T=2) -> A1
-    draw.rounded_rectangle([s(480), s(740), s(620), s(850)], radius=s(10), fill="#FFFBEB", outline="#D97706", width=s(2))
-    multiline_center(
-        draw,
-        550,
-        795,
-        ["IF1 (T=2)", "leak=1.0", "(v+α1)²+β1", "[Level 1 → 3]"],
-        [font(14, True), font(12), font(12.5, True), font(12, True)],
-        ["#B45309", "#475569", "#0F172A", "#D97706"],
-    )
-    draw_arrow(draw, (458, cy_b), (478, cy_b), color="#1E293B", width=2.2)
-
-    a1_b = draw_tensor_3d(
-        draw, 725, cy_b, 86, 86, 36, 24, "#FEF3C7", "#FFFBEB", "#FCD34D", "#B45309", slices=5, grid=4
-    )
-    draw_arrow(draw, (620, cy_b), (678, cy_b), color="#1E293B", width=2.2)
-    multiline_center(
-        draw,
-        740,
-        922,
-        ["第 1 层脉冲率 A1", "8×14×14 / 16×16×16"],
-        [font(14, True), font(12.5)],
-        ["#B45309", "#334155"],
+        1506,
+        595,
+        [
+            "UltraLight-N8192 实测性能（CPU 8 核）",
+            "• MNIST：97.23%  |  41.3 ms/图 (140 ms/批)",
+            "• Fashion-MNIST：87.24%  |  43.7 ms/图 (150 ms/批)",
+            "• CIFAR-10：61.24%  |  106.1 ms/图 (397 ms/批)",
+            "• 总深度仅 4 级，峰值内存 398~585 MiB",
+        ],
+        [font(14, True), font(12.5, True), font(12.5, True), font(12.5, True), font(12.5)],
+        ["#15803D", "#0F172A", "#0F172A", "#0F172A", "#475569"],
+        line_gap=10,
     )
 
-    # 4. Conv2+BN -> I2 (zero repacking stride=2*lanes)
-    c2_b = draw_tensor_3d(
-        draw, 975, cy_b, 62, 62, 54, 34, "#CCFBF1", "#F0FDFA", "#2DD4BF", "#0F766E", slices=8, grid=3
-    )
-    draw_conv_projection(draw, a1_b, c2_b, win_size=22, color="#DC2626")
-    multiline_center(
-        draw,
-        855,
-        665,
-        ["Conv2 (3×3, s=2)", "+ BN 融合（零重排）", "[Level 3 → 4]"],
-        [font(13.5, True), font(12), font(12, True)],
-        ["#0F766E", "#475569", "#0F766E"],
-    )
-    multiline_center(
-        draw,
-        998,
-        922,
-        ["电流特征图 I2", "16×7×7 / 32×8×8"],
-        [font(14, True), font(12.5)],
-        ["#0F766E", "#334155"],
-    )
-
-    # 5. IF2 (T=2) -> A2
-    draw.rounded_rectangle([s(1095), s(740), s(1235), s(850)], radius=s(10), fill="#FFFBEB", outline="#D97706", width=s(2))
-    multiline_center(
-        draw,
-        1165,
-        795,
-        ["IF2 (T=2)", "leak=1.0", "(v+α2)²+β2", "[Level 4 → 6]"],
-        [font(14, True), font(12), font(12.5, True), font(12, True)],
-        ["#B45309", "#475569", "#0F172A", "#D97706"],
-    )
-    draw_arrow(draw, (1064, cy_b), (1093, cy_b), color="#1E293B", width=2.2)
-
-    a2_b = draw_tensor_3d(
-        draw, 1335, cy_b, 62, 62, 54, 34, "#E0E7FF", "#EEF2FF", "#818CF8", "#4338CA", slices=8, grid=3
-    )
-    draw_arrow(draw, (1235, cy_b), (1298, cy_b), color="#1E293B", width=2.2)
-    multiline_center(
-        draw,
-        1358,
-        922,
-        ["第 2 层脉冲率 A2", "16×7×7 / 32×8×8"],
-        [font(14, True), font(12.5)],
-        ["#4338CA", "#334155"],
-    )
-
-    # 6. Flatten + FC -> 1x10
-    fc_in_b = draw_fc_vector(draw, 1515, cy_b, 22, 170, 10, fill="#E0E7FF", outline="#4338CA")
-    fc_out_b = draw_fc_vector(draw, 1675, cy_b, 28, 146, 10, fill="#DCFCE7", outline="#15803D", highlight_idx=5)
-
-    draw_arrow(draw, (1425, cy_b), (1498, cy_b), color="#4338CA", width=2.2)
-    text_center(draw, 1462, cy_b - 18, "Flatten", font(12, True), fill="#4338CA")
-
-    for iy in (fc_in_b["y0"] + 12, cy_b - 32, cy_b + 32, fc_in_b["y1"] - 12):
-        for oy in (fc_out_b["y0"] + 10, cy_b, fc_out_b["y1"] - 10):
-            draw.line([(s(fc_in_b["x1"]), s(iy)), (s(fc_out_b["x0"]), s(oy))], fill="#94A3B8", width=s(1.0))
-
-    multiline_center(
-        draw,
-        1595,
-        665,
-        ["Linear (FC)", "784 / 2048 → 10", "[Level 6 → 7]"],
-        [font(13.5, True), font(12), font(12, True)],
-        ["#4338CA", "#475569", "#4338CA"],
-    )
-    multiline_center(
-        draw,
-        1675,
-        922,
-        ["10 类 Logit", "MNIST 98.34%", "CIFAR-10 68.75%"],
-        [font(14, True), font(12, True), font(12, True)],
-        ["#15803D", "#15803D", "#15803D"],
-    )
-
-    # Bottom comparison strip
-    draw.rounded_rectangle([s(55), s(972), s(1745), s(1014)], radius=s(8), fill="#F1F5F9", outline="#CBD5E1", width=s(1.2))
+    # Bottom bar
+    draw.rounded_rectangle([s(52), s(724), s(1748), s(770)], radius=s(10), fill="#0F172A", outline="#0F172A")
     text_center(
         draw,
         900,
-        993,
-        "注：两套结构均取消末层平均池化与硬权重截断，以 BN 融合 + 无泄漏 2 步 IF + 配方二次激活兼顾高精度与极低乘法深度（明密文一致率均 100.00%）",
-        font(13, True),
-        fill="#1E3A5F",
+        747,
+        "乘法深度分解：Conv1 (1 Level) + IF t=0 (1 Level) + 软重置 (0 Level) + IF t=1 (1 Level) + FC Readout (1 Level) = 4 Levels  →  128-bit 安全下仅需 N = 8192",
+        font(13.5, True),
+        fill="#FFFFFF",
     )
 
     final_img = img.resize((W // 2, H // 2), Image.Resampling.LANCZOS)
@@ -490,4 +513,4 @@ def build_architecture_diagram(out_png: Path):
 
 if __name__ == "__main__":
     project_root = Path(__file__).resolve().parent.parent
-    build_architecture_diagram(project_root / "docs" / "figures" / "snn_network_architecture.png")
+    build_n8192_snn_diagram(project_root / "docs" / "figures" / "snn_network_architecture.png")
