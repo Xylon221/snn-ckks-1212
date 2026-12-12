@@ -58,6 +58,7 @@ struct PrecomputedModel {
     std::vector<Plaintext> readoutMasks;    // [10 * lastChannels], nullptr if all-zero
     size_t skippedConvTaps = 0;
     size_t totalConvTaps = 0;
+    size_t convRotations = 0;
 };
 
 std::vector<double> readVector(std::istream& stream, int count) {
@@ -193,6 +194,11 @@ PrecomputedModel precomputePlaintexts(const Context& context, const Model& model
                 } else {
                     ++pre.skippedConvTaps;
                 }
+            }
+        }
+        for (int tap = 0; tap < numTaps; ++tap) {
+            if (pconv.tapActive[tap] && tap % 9 != 4) {
+                ++pre.convRotations;
             }
         }
     }
@@ -488,6 +494,9 @@ int main(int argc, char** argv) {
                    << ",\n  \"scaling_mod_bits\": " << scalingModBits
                    << ",\n  \"key_generation_ms\": " << keyMilliseconds
                    << ",\n  \"precompute_ms\": " << precomputeMilliseconds
+                   << ",\n  \"conv_multiplications_per_batch\": "
+                   << precomputed.totalConvTaps - precomputed.skippedConvTaps
+                   << ",\n  \"conv_rotations_per_batch\": " << precomputed.convRotations
                    << ",\n  \"peak_rss_kib\": " << usage.ru_maxrss << "\n}\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';

@@ -43,8 +43,18 @@ case "${1:-}" in
     report)
         "$runtime_dir/.venv/bin/python" "$project_dir/scripts/report.py" "$results_dir"
         ;;
+    prune-mnist)
+        baseline="$project_dir/results/n8192/mnist"
+        output="$project_dir/results/mnist-pruning"
+        profile="$project_dir/config/experiment_n8192.json"
+        "$runtime_dir/.venv/bin/python" -u "$project_dir/training/prune_mnist.py" \
+            --config "$profile" --data "$runtime_dir/data" --baseline "$baseline" --output "$output"
+        "$runtime_dir/.venv/bin/python" -u "$project_dir/scripts/benchmark_mnist_pruning.py" \
+            --config "$profile" --binary "$runtime_dir/inference-build/snn_ckks" \
+            --baseline "$baseline" --output "$output"
+        ;;
     *)
-        printf 'Usage: bash scripts/experiment.sh {train|build|infer|report} [all|mnist|fashion-mnist|cifar10]\n' >&2
+        printf 'Usage: bash scripts/experiment.sh {train|build|infer|report|prune-mnist} [all|mnist|fashion-mnist|cifar10]\n' >&2
         exit 2
         ;;
 esac

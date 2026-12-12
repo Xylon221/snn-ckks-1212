@@ -39,3 +39,17 @@ bash scripts/experiment.sh report
 每个数据集保存 `hard.pt` 和 `polynomial.pt`，其中包含模型配置和权重。还保存供 C++ 读取的 `model.txt` 和 `samples.txt`、训练指标 `training.json`、逐样本对比 `predictions.csv`、逐批次耗时 `batches.csv` 和 `ckks.json`。三组实验完成后，`results/REPORT.md` 汇总完整测试集准确率和密文推理指标。
 
 运行 `bash scripts/experiment.sh latency` 可逐张测量 CKKS 延迟，并在相同样本上对比 PyTorch CPU 和 GPU 的明文前向耗时。结果保存在 `results/latency/REPORT.md`。
+
+## MNIST 共享偏移剪枝
+
+实验使用 N=8192 配置下的 MNIST 二次多项式 IF-SNN。剪掉某个共享偏移时，同一个输入通道的 8 个滤波器都将该位置固定为零，OpenFHE 可跳过该偏移的卷积乘法和槽旋转。
+
+已有 `results/n8192/mnist` 基线权重时，构建后可直接运行剪枝实验。需要生成基线权重时，先执行下面第一条命令。
+
+```bash
+SNN_CONFIG=config/experiment_n8192.json SNN_RESULTS_DIR=results/n8192 bash scripts/experiment.sh train mnist
+bash scripts/experiment.sh build
+bash scripts/experiment.sh prune-mnist
+```
+
+结果写入 `results/mnist-pruning/`。`REPORT.md` 汇总完整测试集准确率、CKKS 逐张延迟与打包摊销。子目录保存剪枝权重和 3 轮独立计时的原始数据。

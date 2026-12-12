@@ -8,3 +8,6 @@ results/latency/*
 !results/n8192/
 results/n8192/*
 !results/n8192/REPORT.md
+!results/mnist-pruning/
+results/mnist-pruning/*
+!results/mnist-pruning/REPORT.md
