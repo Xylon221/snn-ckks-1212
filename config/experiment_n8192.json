@@ -1,0 +1,31 @@
+{
+  "name": "ultralight-n8192",
+  "seed": 2026,
+  "batch_size": 256,
+  "validation_size": 5000,
+  "encrypted_per_class": 10,
+  "steps": 2,
+  "ckks": {
+    "depth": 4,
+    "first_mod_bits": 36,
+    "scaling_mod_bits": 30,
+    "lanes": 4
+  },
+  "datasets": {
+    "mnist": {
+      "channels": [8],
+      "epochs": 25,
+      "poly_epochs": 35
+    },
+    "fashion-mnist": {
+      "channels": [8],
+      "epochs": 30,
+      "poly_epochs": 40
+    },
+    "cifar10": {
+      "channels": [16],
+      "epochs": 45,
+      "poly_epochs": 60
+    }
+  }
+}

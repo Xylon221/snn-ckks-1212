@@ -5,3 +5,6 @@ results/*
 !results/latency/
 results/latency/*
 !results/latency/REPORT.md
+!results/n8192/
+results/n8192/*
+!results/n8192/REPORT.md

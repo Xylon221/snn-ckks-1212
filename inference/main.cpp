@@ -21,13 +21,25 @@ using Cipher = Ciphertext<DCRTPoly>;
 using Clock = std::chrono::steady_clock;
 using Scores = std::array<double, 10>;
 
+struct ConvLayer {
+    int inChannels;
+    int outChannels;
+    std::vector<double> alpha;
+    std::vector<double> beta;
+    std::vector<double> kernels;
+    std::vector<double> biases;
+};
+
 struct Model {
-    int inputs, height, width, filters, steps;
-    double leak;
-    std::vector<double> polynomial, kernels, biases, weights, outputBias;
+    int version, inputs, height, width, numConvs, steps;
+    std::vector<ConvLayer> convs;
+    std::vector<double> weights, outputBias;
 
     int area() const { return height * width; }
-    int pooledArea() const { return (height / 4) * (width / 4); }
+    int outStride() const { return 1 << numConvs; }
+    int outHeight() const { return height / outStride(); }
+    int outWidth() const { return width / outStride(); }
+    int outArea() const { return outHeight() * outWidth(); }
 };
 
 struct Sample {
@@ -49,15 +61,29 @@ std::vector<double> readVector(std::istream& stream, int count) {
 Model loadModel(const std::string& path) {
     std::ifstream stream(path);
     Model model{};
-    if (!(stream >> model.inputs >> model.height >> model.width >> model.filters >> model.steps >> model.leak)
-        || model.inputs < 1 || model.height < 4 || model.width < 4 || model.height % 4
-        || model.width % 4 || model.filters < 1 || model.steps < 1) {
-        throw std::runtime_error("Invalid model header: " + path);
+    if (!(stream >> model.version >> model.inputs >> model.height >> model.width >> model.numConvs >> model.steps)
+        || model.version != 2 || model.inputs < 1 || model.numConvs < 1 || model.steps < 1) {
+        throw std::runtime_error("Invalid v2 model header: " + path);
     }
-    model.polynomial = readVector(stream, 4);
-    model.kernels = readVector(stream, model.filters * model.inputs * 9);
-    model.biases = readVector(stream, model.filters);
-    model.weights = readVector(stream, 10 * model.filters * model.pooledArea());
+    int stride = model.outStride();
+    if (model.height % stride != 0 || model.width % stride != 0) {
+        throw std::runtime_error("Image dimensions must be divisible by 2^numConvs");
+    }
+    int inCh = model.inputs;
+    for (int l = 0; l < model.numConvs; ++l) {
+        ConvLayer layer{};
+        layer.inChannels = inCh;
+        if (!(stream >> layer.outChannels) || layer.outChannels < 1) {
+            throw std::runtime_error("Invalid conv layer header");
+        }
+        layer.alpha = readVector(stream, layer.outChannels);
+        layer.beta = readVector(stream, layer.outChannels);
+        layer.kernels = readVector(stream, layer.outChannels * layer.inChannels * 9);
+        layer.biases = readVector(stream, layer.outChannels);
+        inCh = layer.outChannels;
+        model.convs.push_back(std::move(layer));
+    }
+    model.weights = readVector(stream, 10 * inCh * model.outArea());
     model.outputBias = readVector(stream, 10);
     return model;
 }
@@ -90,14 +116,18 @@ int paddedArea(int area) {
 
 std::vector<int32_t> rotationOffsets(const Model& model, int lanes) {
     std::set<int32_t> offsets;
-    for (int row = -1; row <= 1; ++row) {
-        for (int col = -1; col <= 1; ++col) {
-            if (row || col) {
-                offsets.insert((row * model.width + col) * lanes);
+    for (int l = 0; l < model.numConvs; ++l) {
+        int inStride = 1 << l;
+        for (int row = -1; row <= 1; ++row) {
+            for (int col = -1; col <= 1; ++col) {
+                if (row || col) {
+                    offsets.insert((row * inStride * model.width + col * inStride) * lanes);
+                }
             }
         }
     }
-    for (int shift = 1; shift < paddedArea(model.area()); shift *= 2) {
+    int outStride = model.outStride();
+    for (int shift = outStride; shift < paddedArea(model.area()); shift *= 2) {
         offsets.insert(shift * lanes);
     }
     return {offsets.begin(), offsets.end()};
@@ -123,14 +153,15 @@ std::vector<Cipher> encryptImages(const Context& context, const PublicKey<DCRTPo
     return images;
 }
 
-std::vector<Cipher> rotateImages(const Context& context, const Model& model,
-                                 const std::vector<Cipher>& images, int lanes) {
+std::vector<Cipher> rotateFeatures(const Context& context, const Model& model,
+                                   const std::vector<Cipher>& features, int inStride, int lanes) {
     std::vector<Cipher> rotations;
-    for (const auto& image : images) {
+    rotations.reserve(features.size() * 9);
+    for (const auto& feat : features) {
         for (int row = -1; row <= 1; ++row) {
             for (int col = -1; col <= 1; ++col) {
-                int shift = (row * model.width + col) * lanes;
-                rotations.push_back(shift ? context->EvalRotate(image, shift) : image);
+                int shift = (row * inStride * model.width + col * inStride) * lanes;
+                rotations.push_back(shift ? context->EvalRotate(feat, shift) : feat);
             }
         }
     }
@@ -145,37 +176,39 @@ void accumulate(const Context& context, Cipher& sum, const Cipher& term) {
     }
 }
 
-Cipher convolution(const Context& context, const Model& model, const std::vector<Cipher>& rotations,
-                   int filter, int lanes, int slots) {
+Cipher convolution(const Context& context, const Model& model, const ConvLayer& layer,
+                   const std::vector<Cipher>& rotations, int filter, int inStride, int outStride,
+                   int lanes, int slots) {
     Cipher current;
+    uint32_t level = rotations.front()->GetLevel();
     for (int tap = 0; tap < static_cast<int>(rotations.size()); ++tap) {
-        int dy = (tap % 9) / 3 - 1;
-        int dx = tap % 3 - 1;
-        double weight = model.kernels[filter * model.inputs * 9 + tap];
+        int dy = ((tap % 9) / 3 - 1) * inStride;
+        int dx = (tap % 3 - 1) * inStride;
+        double weight = layer.kernels[filter * layer.inChannels * 9 + tap];
         std::vector<double> mask(slots);
-        for (int y = 0; y < model.height; y += 2) {
-            for (int x = 0; x < model.width; x += 2) {
+        for (int y = 0; y < model.height; y += outStride) {
+            for (int x = 0; x < model.width; x += outStride) {
                 if (y + dy >= 0 && y + dy < model.height && x + dx >= 0 && x + dx < model.width) {
                     auto start = mask.begin() + (y * model.width + x) * lanes;
                     std::fill_n(start, lanes, weight);
                 }
             }
         }
-        auto encoded = context->MakeCKKSPackedPlaintext(mask);
+        auto encoded = context->MakeCKKSPackedPlaintext(mask, 1, level);
         accumulate(context, current, context->EvalMult(rotations[tap], encoded));
     }
-    return context->EvalAdd(current, model.biases[filter]);
+    return context->EvalAdd(current, layer.biases[filter]);
 }
 
-Cipher timeSum(const Context& context, const Model& model, const Cipher& current) {
+Cipher timeSum(const Context& context, int steps, double alpha, double beta, const Cipher& current) {
     Cipher activity;
     Cipher voltage = current;
-    for (int step = 0; step < model.steps; ++step) {
-        auto spike = context->EvalPoly(voltage, model.polynomial);
+    for (int step = 0; step < steps; ++step) {
+        auto shifted = context->EvalAdd(voltage, alpha);
+        auto spike = context->EvalAdd(context->EvalSquare(shifted), beta);
         accumulate(context, activity, spike);
-        if (step + 1 < model.steps) {
-            auto residual = context->EvalSub(voltage, spike);
-            voltage = context->EvalAdd(current, context->EvalMult(residual, model.leak));
+        if (step + 1 < steps) {
+            voltage = context->EvalAdd(context->EvalSub(voltage, spike), current);
         }
     }
     return activity;
@@ -183,11 +216,13 @@ Cipher timeSum(const Context& context, const Model& model, const Cipher& current
 
 std::vector<double> readoutMask(const Model& model, int category, int filter, int lanes, int slots) {
     std::vector<double> mask(slots);
-    int base = (category * model.filters + filter) * model.pooledArea();
-    for (int y = 0; y < model.height; y += 2) {
-        for (int x = 0; x < model.width; x += 2) {
-            int feature = (y / 4) * (model.width / 4) + x / 4;
-            double weight = model.weights[base + feature] / (4 * model.steps);
+    int lastChannels = model.convs.back().outChannels;
+    int outStride = model.outStride();
+    int base = (category * lastChannels + filter) * model.outArea();
+    for (int y = 0; y < model.height; y += outStride) {
+        for (int x = 0; x < model.width; x += outStride) {
+            int feature = (y / outStride) * model.outWidth() + (x / outStride);
+            double weight = model.weights[base + feature];
             auto start = mask.begin() + (y * model.width + x) * lanes;
             std::fill_n(start, lanes, weight);
         }
@@ -196,21 +231,34 @@ std::vector<double> readoutMask(const Model& model, int category, int filter, in
 }
 
 std::array<Cipher, 10> evaluate(const Context& context, const Model& model,
-                               const std::vector<Cipher>& images, int lanes, int slots) {
-    const auto rotations = rotateImages(context, model, images, lanes);
+                                const std::vector<Cipher>& images, int lanes, int slots) {
+    std::vector<Cipher> features = images;
+    for (int l = 0; l < model.numConvs; ++l) {
+        const auto& layer = model.convs[l];
+        int inStride = 1 << l;
+        int outStride = 1 << (l + 1);
+        const auto rotations = rotateFeatures(context, model, features, inStride, lanes);
+        std::vector<Cipher> nextFeatures(layer.outChannels);
+        for (int filter = 0; filter < layer.outChannels; ++filter) {
+            auto current = convolution(context, model, layer, rotations, filter, inStride, outStride, lanes, slots);
+            nextFeatures[filter] = timeSum(context, model.steps, layer.alpha[filter], layer.beta[filter], current);
+        }
+        features = std::move(nextFeatures);
+    }
+
     std::array<Cipher, 10> outputs;
-    for (int filter = 0; filter < model.filters; ++filter) {
-        auto current = convolution(context, model, rotations, filter, lanes, slots);
-        auto activity = timeSum(context, model, current);
+    uint32_t level = features.front()->GetLevel();
+    for (int filter = 0; filter < static_cast<int>(features.size()); ++filter) {
         for (int category = 0; category < 10; ++category) {
             auto mask = readoutMask(model, category, filter, lanes, slots);
-            auto encoded = context->MakeCKKSPackedPlaintext(mask, 1, activity->GetLevel());
-            accumulate(context, outputs[category], context->EvalMult(activity, encoded));
+            auto encoded = context->MakeCKKSPackedPlaintext(mask, 1, level);
+            accumulate(context, outputs[category], context->EvalMult(features[filter], encoded));
         }
     }
+    int outStride = model.outStride();
     for (int category = 0; category < 10; ++category) {
         auto& scores = outputs[category];
-        for (int shift = 1; shift < paddedArea(model.area()); shift *= 2) {
+        for (int shift = outStride; shift < paddedArea(model.area()); shift *= 2) {
             scores = context->EvalAdd(scores, context->EvalRotate(scores, shift * lanes));
         }
         scores = context->EvalAdd(scores, model.outputBias[category]);
@@ -244,13 +292,16 @@ void writeSample(std::ostream& csv, const Sample& sample, const Scores& scores, 
 
 int main(int argc, char** argv) {
     try {
-        if (argc != 7) {
-            throw std::runtime_error("Usage: snn_ckks MODEL SAMPLES OUTPUT_DIR LANES LIMIT DEPTH");
+        if (argc != 7 && argc != 9) {
+            throw std::runtime_error(
+                "Usage: snn_ckks MODEL SAMPLES OUTPUT_DIR LANES LIMIT DEPTH [FIRST_MOD_BITS SCALING_MOD_BITS]");
         }
         const auto model = loadModel(argv[1]);
         int lanes = std::stoi(argv[4]);
         int limit = std::stoi(argv[5]);
         int depth = std::stoi(argv[6]);
+        int firstModBits = (argc == 9) ? std::stoi(argv[7]) : 40;
+        int scalingModBits = (argc == 9) ? std::stoi(argv[8]) : 32;
         if (lanes < 1 || (lanes & (lanes - 1)) || limit < 1 || depth < 1) {
             throw std::runtime_error("LANES must be a positive power of two; LIMIT and DEPTH must be positive");
         }
@@ -265,16 +316,21 @@ int main(int argc, char** argv) {
         int slots = paddedArea(model.area()) * lanes;
         CCParams<CryptoContextCKKSRNS> settings;
         settings.SetMultiplicativeDepth(depth);
-        settings.SetFirstModSize(50);
-        settings.SetScalingModSize(40);
+        settings.SetFirstModSize(firstModBits);
+        settings.SetScalingModSize(scalingModBits);
         settings.SetBatchSize(slots);
         settings.SetSecurityLevel(HEStd_128_classic);
+        if (slots <= 4096 && depth <= 5) {
+            settings.SetKeySwitchTechnique(BV);
+            settings.SetDigitSize(10);
+        }
         auto context = GenCryptoContext(settings);
         context->Enable(PKE);
         context->Enable(KEYSWITCH);
         context->Enable(LEVELEDSHE);
         context->Enable(ADVANCEDSHE);
-        std::cout << "ring=" << context->GetRingDimension() << " slots=" << slots << " depth=" << depth << std::endl;
+        std::cout << "ring=" << context->GetRingDimension() << " slots=" << slots << " depth=" << depth
+                  << " mods=" << firstModBits << "/" << scalingModBits << std::endl;
         auto start = Clock::now();
         auto key = context->KeyGen();
         context->EvalMultKeyGen(key.secretKey);
@@ -325,7 +381,8 @@ int main(int argc, char** argv) {
                    << context->GetRingDimension() << ",\n  \"slots\": " << slots
                    << ",\n  \"lanes\": " << lanes << ",\n  \"depth\": " << depth
                    << ",\n  \"omp_threads\": " << omp_get_max_threads()
-                   << ",\n  \"first_mod_bits\": 50,\n  \"scaling_mod_bits\": 40"
+                   << ",\n  \"first_mod_bits\": " << firstModBits
+                   << ",\n  \"scaling_mod_bits\": " << scalingModBits
                    << ",\n  \"key_generation_ms\": " << keyMilliseconds
                    << ",\n  \"peak_rss_kib\": " << usage.ru_maxrss << "\n}\n";
     } catch (const std::exception& error) {

@@ -1,14 +1,31 @@
 {
+  "name": "lowdepth-n16384",
   "seed": 2026,
   "batch_size": 256,
   "validation_size": 5000,
   "encrypted_per_class": 10,
-  "steps": 4,
-  "leak": 0.5,
-  "polynomial_radius": 1.5,
+  "steps": 2,
+  "ckks": {
+    "depth": 7,
+    "first_mod_bits": 40,
+    "scaling_mod_bits": 32,
+    "lanes": 8
+  },
   "datasets": {
-    "mnist": {"channels": 8, "epochs": 15, "fine_tune_epochs": 30},
-    "fashion-mnist": {"channels": 8, "epochs": 20, "fine_tune_epochs": 30},
-    "cifar10": {"channels": 16, "epochs": 25, "fine_tune_epochs": 40}
+    "mnist": {
+      "channels": [8, 16],
+      "epochs": 25,
+      "poly_epochs": 35
+    },
+    "fashion-mnist": {
+      "channels": [8, 16],
+      "epochs": 30,
+      "poly_epochs": 40
+    },
+    "cifar10": {
+      "channels": [16, 32],
+      "epochs": 45,
+      "poly_epochs": 60
+    }
   }
 }

@@ -22,44 +22,55 @@ def load_dataset(name, directory, train):
     )
 
 
+def augment_batch(images, name, generator):
+    if name == "cifar10":
+        flip = torch.rand(len(images), 1, 1, 1, device=images.device, generator=generator) < 0.5
+        images = torch.where(flip, images.flip(-1), images)
+        padded = F.pad(images, (4, 4, 4, 4), mode="reflect")
+        h, w = images.shape[2], images.shape[3]
+        dy = int(torch.randint(0, 9, (1,), device=images.device, generator=generator).item())
+        dx = int(torch.randint(0, 9, (1,), device=images.device, generator=generator).item())
+        images = padded[:, :, dy : dy + h, dx : dx + w]
+    elif name == "fashion-mnist":
+        flip = torch.rand(len(images), 1, 1, 1, device=images.device, generator=generator) < 0.5
+        images = torch.where(flip, images.flip(-1), images)
+    return images
+
+
 @torch.inference_mode()
 def evaluate(model, images, labels, batch_size):
     model.eval()
-    predictions, overflow = [], []
+    predictions = []
     for batch in images.split(batch_size):
-        scores, penalty = model(batch)
-        predictions.append(scores)
-        overflow.append(penalty.expand(len(batch)))
+        predictions.append(model(batch))
     scores = torch.cat(predictions)
     accuracy = (scores.argmax(dim=1) == labels).float().mean().item()
-    return accuracy, scores, torch.cat(overflow).mean().item()
+    return accuracy, scores
 
 
-def fit(model, train, validation, settings, epochs, learning_rate, seed):
-    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate)
+def fit(model, train, validation, dataset_name, settings, epochs, learning_rate, seed):
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, weight_decay=1e-4)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, epochs)
     generator = torch.Generator(device="cuda").manual_seed(seed)
-    best_accuracy, best_state = -1, None
+    best_accuracy, best_state = -1.0, None
     history = []
     batch_size = settings["batch_size"]
+    phase = "polynomial" if model.polynomial else "hard"
     for epoch in range(1, epochs + 1):
         start = time.perf_counter()
         model.train()
         losses = []
         for ids in torch.randperm(len(train[0]), device="cuda", generator=generator).split(batch_size):
             images, labels = train[0][ids], train[1][ids]
-            if images.shape[1] == 3:
-                flip = torch.rand(len(ids), 1, 1, 1, device="cuda", generator=generator) < 0.5
-                images = torch.where(flip, images.flip(-1), images)
+            images = augment_batch(images, dataset_name, generator)
             optimizer.zero_grad(set_to_none=True)
-            scores, overflow = model(images)
-            loss = F.cross_entropy(scores, labels) + (2.0 if model.polynomial else 0.2) * overflow
+            scores = model(images)
+            loss = F.cross_entropy(scores, labels)
             loss.backward()
+            torch.nn.utils.clip_grad_norm_(model.parameters(), 2.0)
             optimizer.step()
-            if model.polynomial:
-                model.constrain_current()
             losses.append(loss.detach().expand(len(ids)))
-        accuracy, _, overflow = evaluate(model, *validation, batch_size)
+        accuracy, _ = evaluate(model, *validation, batch_size)
         schedule.step()
         if accuracy > best_accuracy:
             best_accuracy = accuracy
@@ -68,12 +79,11 @@ def fit(model, train, validation, settings, epochs, learning_rate, seed):
             "epoch": epoch,
             "loss": torch.cat(losses).mean().item(),
             "validation_accuracy": accuracy,
-            "validation_overflow": overflow,
             "seconds": time.perf_counter() - start,
         }
         history.append(row)
-        phase = "polynomial" if model.polynomial else "hard"
-        print(phase, json.dumps(row), flush=True)
+        if epoch == 1 or epoch % 5 == 0 or epoch == epochs:
+            print(phase, json.dumps(row), flush=True)
     model.load_state_dict(best_state)
     return history
 
@@ -83,11 +93,21 @@ def write_row(handle, values):
 
 
 def export_model(path, model, shape):
+    model.eval()
     with path.open("w", encoding="utf-8") as handle:
-        write_row(handle, [*shape, model.conv.out_channels, model.steps, model.leak])
-        write_row(handle, model.coefficients())
-        for parameter in (model.conv.weight, model.conv.bias, model.readout.weight, model.readout.bias):
-            write_row(handle, parameter.detach().cpu().flatten().tolist())
+        # version=2, inputs, height, width, num_convs, steps
+        write_row(handle, [2, *shape, len(model.blocks), model.steps])
+        for idx, block in enumerate(model.blocks):
+            w, b = block.fused_conv_params(input_scale=1.0 if idx == 0 else 1.0 / model.steps)
+            write_row(handle, [w.shape[0]])
+            write_row(handle, block.alpha.detach().cpu().flatten().tolist())
+            write_row(handle, block.beta.detach().cpu().flatten().tolist())
+            write_row(handle, w.cpu().flatten().tolist())
+            write_row(handle, b.cpu().flatten().tolist())
+        fc_w = (model.readout.weight.detach() / model.steps).cpu().flatten().tolist()
+        fc_b = model.readout.bias.detach().cpu().flatten().tolist()
+        write_row(handle, fc_w)
+        write_row(handle, fc_b)
 
 
 def export_samples(path, images, labels, hard_scores, polynomial_scores, seed, per_class):
@@ -117,47 +137,52 @@ def train_one(name, settings, data, results):
     seed = settings["seed"]
     torch.manual_seed(seed)
     start = time.perf_counter()
-    print(f"Loading {name}", flush=True)
+    print(f"Loading {name} ({settings.get('name', 'default')})", flush=True)
     images, labels = load_dataset(name, data, train=True)
     test = load_dataset(name, data, train=False)
     order = torch.randperm(len(images), generator=torch.Generator().manual_seed(seed)).to(images.device)
-    validation_ids = order[:settings["validation_size"]]
-    training_ids = order[settings["validation_size"]:]
+    validation_ids = order[: settings["validation_size"]]
+    training_ids = order[settings["validation_size"] :]
     validation = images[validation_ids], labels[validation_ids]
     train = images[training_ids], labels[training_ids]
     del images, labels
     shape = tuple(test[0].shape[1:])
-    model = SpikingClassifier(
-        shape, options["channels"], settings["steps"], settings["leak"], settings["polynomial_radius"]
-    ).cuda()
-    hard_history = fit(model, train, validation, settings, options["epochs"], 0.003, seed)
-    hard_accuracy, hard_scores, _ = evaluate(model, *test, settings["batch_size"])
+
     architecture = {
         "image_shape": shape,
         "channels": options["channels"],
-        "steps": model.steps,
-        "leak": model.leak,
-        "radius": model.radius,
+        "steps": settings["steps"],
+        "leak": 1.0,
+        "activation": "quadratic_shift",
     }
+
+    hard_model = SpikingClassifier(shape, options["channels"], settings["steps"], polynomial=False).cuda()
+    hard_history = fit(hard_model, train, validation, name, settings, options["epochs"], 0.003, seed)
+    hard_accuracy, hard_scores = evaluate(hard_model, *test, settings["batch_size"])
     torch.save(
-        {"state_dict": model.cpu().state_dict(), "architecture": architecture, "polynomial": False},
+        {"state_dict": hard_model.cpu().state_dict(), "architecture": architecture, "polynomial": False},
         output / "hard.pt",
     )
-    model.cuda()
-    model.polynomial = True
-    model.constrain_current()
-    polynomial_history = fit(model, train, validation, settings, options["fine_tune_epochs"], 0.003, seed + 1)
-    soft_accuracy, soft_scores, overflow = evaluate(model, *test, settings["batch_size"])
+
+    torch.manual_seed(seed + 1)
+    poly_model = SpikingClassifier(shape, options["channels"], settings["steps"], polynomial=True).cuda()
+    poly_epochs = options.get("poly_epochs", options["epochs"])
+    polynomial_history = fit(poly_model, train, validation, name, settings, poly_epochs, 0.003, seed + 1)
+    soft_accuracy, soft_scores = evaluate(poly_model, *test, settings["batch_size"])
+    fused_diff = poly_model.verify_fused_export(test[0][:32])
     torch.save(
-        {"state_dict": model.cpu().state_dict(), "architecture": architecture, "polynomial": True},
+        {"state_dict": poly_model.cpu().state_dict(), "architecture": architecture, "polynomial": True},
         output / "polynomial.pt",
     )
-    export_model(output / "model.txt", model, shape)
+
+    export_model(output / "model.txt", poly_model, shape)
     export_samples(
         output / "samples.txt", *test, hard_scores, soft_scores, seed, settings["encrypted_per_class"]
     )
     metrics = {
         "dataset": name,
+        "profile": settings.get("name", "default"),
+        "architecture": architecture,
         "gpu": torch.cuda.get_device_name(),
         "torch_version": torch.__version__,
         "training_images": len(train[0]),
@@ -165,13 +190,16 @@ def train_one(name, settings, data, results):
         "test_images": len(test[0]),
         "hard_accuracy": hard_accuracy,
         "polynomial_accuracy": soft_accuracy,
-        "test_overflow": overflow,
+        "fused_export_max_diff": fused_diff,
         "seconds": time.perf_counter() - start,
         "hard_history": hard_history,
         "polynomial_history": polynomial_history,
     }
     (output / "training.json").write_text(json.dumps(metrics, indent=2) + "\n", encoding="utf-8")
-    print(f"{name}: hard={hard_accuracy:.4f}, polynomial={soft_accuracy:.4f}", flush=True)
+    print(
+        f"{name}: hard={hard_accuracy:.4f}, polynomial={soft_accuracy:.4f}, fused_diff={fused_diff:.2e}",
+        flush=True,
+    )
 
 
 def main():
@@ -187,7 +215,7 @@ def main():
     torch.backends.cudnn.allow_tf32 = False
     torch.backends.cuda.matmul.allow_tf32 = False
     settings = json.loads(args.config.read_text(encoding="utf-8"))
-    for name in (DATASETS if args.dataset == "all" else [args.dataset]):
+    for name in DATASETS if args.dataset == "all" else [args.dataset]:
         train_one(name, settings, args.data, args.results)
 
 
