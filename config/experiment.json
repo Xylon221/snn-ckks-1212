@@ -1,0 +1,14 @@
+{
+  "seed": 2026,
+  "batch_size": 256,
+  "validation_size": 5000,
+  "encrypted_per_class": 10,
+  "steps": 4,
+  "leak": 0.5,
+  "polynomial_radius": 1.5,
+  "datasets": {
+    "mnist": {"channels": 8, "epochs": 15, "fine_tune_epochs": 30},
+    "fashion-mnist": {"channels": 8, "epochs": 20, "fine_tune_epochs": 30},
+    "cifar10": {"channels": 16, "epochs": 25, "fine_tune_epochs": 40}
+  }
+}
