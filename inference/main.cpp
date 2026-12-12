@@ -48,6 +48,18 @@ struct Sample {
     std::vector<double> pixels;
 };
 
+struct PrecomputedConv {
+    std::vector<bool> tapActive;            // [inChannels * 9]
+    std::vector<Plaintext> masks;           // [outChannels * inChannels * 9], nullptr if zero
+};
+
+struct PrecomputedModel {
+    std::vector<PrecomputedConv> convs;
+    std::vector<Plaintext> readoutMasks;    // [10 * lastChannels], nullptr if all-zero
+    size_t skippedConvTaps = 0;
+    size_t totalConvTaps = 0;
+};
+
 std::vector<double> readVector(std::istream& stream, int count) {
     std::vector<double> values(count);
     for (auto& value : values) {
@@ -137,10 +149,90 @@ double milliseconds(Clock::time_point start) {
     return std::chrono::duration<double, std::milli>(Clock::now() - start).count();
 }
 
+PrecomputedModel precomputePlaintexts(const Context& context, const Model& model, int lanes, int slots) {
+    PrecomputedModel pre;
+    pre.convs.resize(model.numConvs);
+    constexpr double kZeroEps = 1e-12;
+
+    for (int l = 0; l < model.numConvs; ++l) {
+        const auto& layer = model.convs[l];
+        int inStride = 1 << l;
+        int outStride = 1 << (l + 1);
+        uint32_t level = static_cast<uint32_t>(l * (1 + model.steps));
+        int numTaps = layer.inChannels * 9;
+        auto& pconv = pre.convs[l];
+        pconv.tapActive.assign(numTaps, false);
+        pconv.masks.resize(layer.outChannels * numTaps);
+        pre.totalConvTaps += static_cast<size_t>(layer.outChannels) * numTaps;
+
+        #pragma omp parallel for schedule(static)
+        for (int filter = 0; filter < layer.outChannels; ++filter) {
+            for (int tap = 0; tap < numTaps; ++tap) {
+                double weight = layer.kernels[filter * numTaps + tap];
+                if (std::abs(weight) < kZeroEps) {
+                    continue;
+                }
+                int dy = ((tap % 9) / 3 - 1) * inStride;
+                int dx = (tap % 3 - 1) * inStride;
+                std::vector<double> mask(slots);
+                for (int y = 0; y < model.height; y += outStride) {
+                    for (int x = 0; x < model.width; x += outStride) {
+                        if (y + dy >= 0 && y + dy < model.height && x + dx >= 0 && x + dx < model.width) {
+                            auto start = mask.begin() + (y * model.width + x) * lanes;
+                            std::fill_n(start, lanes, weight);
+                        }
+                    }
+                }
+                pconv.masks[filter * numTaps + tap] = context->MakeCKKSPackedPlaintext(mask, 1, level);
+            }
+        }
+        for (int filter = 0; filter < layer.outChannels; ++filter) {
+            for (int tap = 0; tap < numTaps; ++tap) {
+                if (pconv.masks[filter * numTaps + tap]) {
+                    pconv.tapActive[tap] = true;
+                } else {
+                    ++pre.skippedConvTaps;
+                }
+            }
+        }
+    }
+
+    int lastChannels = model.convs.back().outChannels;
+    int outStride = model.outStride();
+    uint32_t readoutLevel = static_cast<uint32_t>(model.numConvs * (1 + model.steps));
+    pre.readoutMasks.resize(10 * lastChannels);
+
+    #pragma omp parallel for collapse(2) schedule(static)
+    for (int category = 0; category < 10; ++category) {
+        for (int filter = 0; filter < lastChannels; ++filter) {
+            int base = (category * lastChannels + filter) * model.outArea();
+            bool nonZero = false;
+            std::vector<double> mask(slots);
+            for (int y = 0; y < model.height; y += outStride) {
+                for (int x = 0; x < model.width; x += outStride) {
+                    int feature = (y / outStride) * model.outWidth() + (x / outStride);
+                    double weight = model.weights[base + feature];
+                    if (std::abs(weight) >= kZeroEps) {
+                        nonZero = true;
+                        auto start = mask.begin() + (y * model.width + x) * lanes;
+                        std::fill_n(start, lanes, weight);
+                    }
+                }
+            }
+            if (nonZero) {
+                pre.readoutMasks[category * lastChannels + filter] =
+                    context->MakeCKKSPackedPlaintext(mask, 1, readoutLevel);
+            }
+        }
+    }
+    return pre;
+}
+
 std::vector<Cipher> encryptImages(const Context& context, const PublicKey<DCRTPoly>& key,
                                   const Model& model, const std::vector<Sample>& samples,
                                   int begin, int count, int lanes, int slots) {
-    std::vector<Cipher> images;
+    std::vector<Cipher> images(model.inputs);
+    #pragma omp parallel for schedule(static)
     for (int channel = 0; channel < model.inputs; ++channel) {
         std::vector<double> values(slots);
         for (int location = 0; location < model.area(); ++location) {
@@ -148,21 +240,46 @@ std::vector<Cipher> encryptImages(const Context& context, const PublicKey<DCRTPo
                 values[location * lanes + lane] = samples[begin + lane].pixels[channel * model.area() + location];
             }
         }
-        images.push_back(context->Encrypt(key, context->MakeCKKSPackedPlaintext(values)));
+        images[channel] = context->Encrypt(key, context->MakeCKKSPackedPlaintext(values));
     }
     return images;
 }
 
 std::vector<Cipher> rotateFeatures(const Context& context, const Model& model,
-                                   const std::vector<Cipher>& features, int inStride, int lanes) {
-    std::vector<Cipher> rotations;
-    rotations.reserve(features.size() * 9);
-    for (const auto& feat : features) {
-        for (int row = -1; row <= 1; ++row) {
-            for (int col = -1; col <= 1; ++col) {
-                int shift = (row * inStride * model.width + col * inStride) * lanes;
-                rotations.push_back(shift ? context->EvalRotate(feat, shift) : feat);
+                                   const std::vector<Cipher>& features, const std::vector<bool>& tapActive,
+                                   int inStride, int lanes) {
+    const int nFeat = static_cast<int>(features.size());
+    const uint32_t m = context->GetRingDimension() * 2;
+    std::vector<std::shared_ptr<std::vector<DCRTPoly>>> precomps(nFeat);
+    #pragma omp parallel for schedule(static)
+    for (int c = 0; c < nFeat; ++c) {
+        bool needRotate = false;
+        for (int k = 0; k < 9; ++k) {
+            if (k != 4 && tapActive[c * 9 + k]) {
+                needRotate = true;
+                break;
             }
+        }
+        if (needRotate) {
+            precomps[c] = context->EvalFastRotationPrecompute(features[c]);
+        }
+    }
+
+    std::vector<Cipher> rotations(nFeat * 9);
+    #pragma omp parallel for schedule(static)
+    for (int tap = 0; tap < nFeat * 9; ++tap) {
+        if (!tapActive[tap]) {
+            continue;
+        }
+        int c = tap / 9;
+        int k = tap % 9;
+        int row = k / 3 - 1;
+        int col = k % 3 - 1;
+        int shift = (row * inStride * model.width + col * inStride) * lanes;
+        if (shift == 0) {
+            rotations[tap] = features[c];
+        } else {
+            rotations[tap] = context->EvalFastRotation(features[c], static_cast<uint32_t>(shift), m, precomps[c]);
         }
     }
     return rotations;
@@ -176,25 +293,16 @@ void accumulate(const Context& context, Cipher& sum, const Cipher& term) {
     }
 }
 
-Cipher convolution(const Context& context, const Model& model, const ConvLayer& layer,
-                   const std::vector<Cipher>& rotations, int filter, int inStride, int outStride,
-                   int lanes, int slots) {
+Cipher convolution(const Context& context, const ConvLayer& layer, const PrecomputedConv& pconv,
+                   const std::vector<Cipher>& rotations, int filter) {
     Cipher current;
-    uint32_t level = rotations.front()->GetLevel();
-    for (int tap = 0; tap < static_cast<int>(rotations.size()); ++tap) {
-        int dy = ((tap % 9) / 3 - 1) * inStride;
-        int dx = (tap % 3 - 1) * inStride;
-        double weight = layer.kernels[filter * layer.inChannels * 9 + tap];
-        std::vector<double> mask(slots);
-        for (int y = 0; y < model.height; y += outStride) {
-            for (int x = 0; x < model.width; x += outStride) {
-                if (y + dy >= 0 && y + dy < model.height && x + dx >= 0 && x + dx < model.width) {
-                    auto start = mask.begin() + (y * model.width + x) * lanes;
-                    std::fill_n(start, lanes, weight);
-                }
-            }
+    int numTaps = layer.inChannels * 9;
+    int base = filter * numTaps;
+    for (int tap = 0; tap < numTaps; ++tap) {
+        const auto& encoded = pconv.masks[base + tap];
+        if (!encoded) {
+            continue;
         }
-        auto encoded = context->MakeCKKSPackedPlaintext(mask, 1, level);
         accumulate(context, current, context->EvalMult(rotations[tap], encoded));
     }
     return context->EvalAdd(current, layer.biases[filter]);
@@ -214,54 +322,41 @@ Cipher timeSum(const Context& context, int steps, double alpha, double beta, con
     return activity;
 }
 
-std::vector<double> readoutMask(const Model& model, int category, int filter, int lanes, int slots) {
-    std::vector<double> mask(slots);
-    int lastChannels = model.convs.back().outChannels;
-    int outStride = model.outStride();
-    int base = (category * lastChannels + filter) * model.outArea();
-    for (int y = 0; y < model.height; y += outStride) {
-        for (int x = 0; x < model.width; x += outStride) {
-            int feature = (y / outStride) * model.outWidth() + (x / outStride);
-            double weight = model.weights[base + feature];
-            auto start = mask.begin() + (y * model.width + x) * lanes;
-            std::fill_n(start, lanes, weight);
-        }
-    }
-    return mask;
-}
-
-std::array<Cipher, 10> evaluate(const Context& context, const Model& model,
-                                const std::vector<Cipher>& images, int lanes, int slots) {
+std::array<Cipher, 10> evaluate(const Context& context, const Model& model, const PrecomputedModel& pre,
+                                const std::vector<Cipher>& images, int lanes) {
     std::vector<Cipher> features = images;
     for (int l = 0; l < model.numConvs; ++l) {
         const auto& layer = model.convs[l];
+        const auto& pconv = pre.convs[l];
         int inStride = 1 << l;
-        int outStride = 1 << (l + 1);
-        const auto rotations = rotateFeatures(context, model, features, inStride, lanes);
+        const auto rotations = rotateFeatures(context, model, features, pconv.tapActive, inStride, lanes);
         std::vector<Cipher> nextFeatures(layer.outChannels);
+        #pragma omp parallel for schedule(static)
         for (int filter = 0; filter < layer.outChannels; ++filter) {
-            auto current = convolution(context, model, layer, rotations, filter, inStride, outStride, lanes, slots);
+            auto current = convolution(context, layer, pconv, rotations, filter);
             nextFeatures[filter] = timeSum(context, model.steps, layer.alpha[filter], layer.beta[filter], current);
         }
         features = std::move(nextFeatures);
     }
 
-    std::array<Cipher, 10> outputs;
-    uint32_t level = features.front()->GetLevel();
-    for (int filter = 0; filter < static_cast<int>(features.size()); ++filter) {
-        for (int category = 0; category < 10; ++category) {
-            auto mask = readoutMask(model, category, filter, lanes, slots);
-            auto encoded = context->MakeCKKSPackedPlaintext(mask, 1, level);
-            accumulate(context, outputs[category], context->EvalMult(features[filter], encoded));
-        }
-    }
+    int lastChannels = static_cast<int>(features.size());
     int outStride = model.outStride();
+    std::array<Cipher, 10> outputs;
+
+    #pragma omp parallel for schedule(static)
     for (int category = 0; category < 10; ++category) {
-        auto& scores = outputs[category];
+        Cipher scores;
+        for (int filter = 0; filter < lastChannels; ++filter) {
+            const auto& encoded = pre.readoutMasks[category * lastChannels + filter];
+            if (!encoded) {
+                continue;
+            }
+            accumulate(context, scores, context->EvalMult(features[filter], encoded));
+        }
         for (int shift = outStride; shift < paddedArea(model.area()); shift *= 2) {
             scores = context->EvalAdd(scores, context->EvalRotate(scores, shift * lanes));
         }
-        scores = context->EvalAdd(scores, model.outputBias[category]);
+        outputs[category] = context->EvalAdd(scores, model.outputBias[category]);
     }
     return outputs;
 }
@@ -296,6 +391,7 @@ int main(int argc, char** argv) {
             throw std::runtime_error(
                 "Usage: snn_ckks MODEL SAMPLES OUTPUT_DIR LANES LIMIT DEPTH [FIRST_MOD_BITS SCALING_MOD_BITS]");
         }
+        omp_set_max_active_levels(1);
         const auto model = loadModel(argv[1]);
         int lanes = std::stoi(argv[4]);
         int limit = std::stoi(argv[5]);
@@ -336,6 +432,13 @@ int main(int argc, char** argv) {
         context->EvalMultKeyGen(key.secretKey);
         context->EvalRotateKeyGen(key.secretKey, rotationOffsets(model, lanes));
         double keyMilliseconds = milliseconds(start);
+
+        start = Clock::now();
+        const auto precomputed = precomputePlaintexts(context, model, lanes, slots);
+        double precomputeMilliseconds = milliseconds(start);
+        std::cout << "precompute_ms=" << precomputeMilliseconds << " skipped_taps=" << precomputed.skippedConvTaps
+                  << "/" << precomputed.totalConvTaps << std::endl;
+
         csv << std::setprecision(12)
             << "index,label,hard_prediction,polynomial_prediction,ckks_prediction,mae,max_abs_error,batch";
         for (int category = 0; category < 10; ++category) {
@@ -349,7 +452,7 @@ int main(int argc, char** argv) {
             auto images = encryptImages(context, key.publicKey, model, samples, begin, count, lanes, slots);
             double encryptMilliseconds = milliseconds(start);
             start = Clock::now();
-            auto predictions = evaluate(context, model, images, lanes, slots);
+            auto predictions = evaluate(context, model, precomputed, images, lanes);
             double inferenceMilliseconds = milliseconds(start);
             start = Clock::now();
             std::vector<Scores> scores(count);
@@ -384,6 +487,7 @@ int main(int argc, char** argv) {
                    << ",\n  \"first_mod_bits\": " << firstModBits
                    << ",\n  \"scaling_mod_bits\": " << scalingModBits
                    << ",\n  \"key_generation_ms\": " << keyMilliseconds
+                   << ",\n  \"precompute_ms\": " << precomputeMilliseconds
                    << ",\n  \"peak_rss_kib\": " << usage.ru_maxrss << "\n}\n";
     } catch (const std::exception& error) {
         std::cerr << error.what() << '\n';
