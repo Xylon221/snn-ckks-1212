@@ -22,11 +22,15 @@ $$
 
 ## 2. 算法与密码学参数协同优化
 
-图 1 给出了优化后的低深度 IF-SNN 网络模型结构以及结合 OpenFHE CKKS 的端到端密文推理全流程框架，直观展示了各算子的乘法深度消耗与密文层级（Level 0 → Level 4）演化过程。
+图 1 展示了本文设计的两套低深度 IF-SNN 立体网络模型结构（`UltraLight-N8192` 与 `LowDepth-N16384`），图 2 给出了结合 OpenFHE CKKS 的端到端密文推理全流程与层级（Level 0 → Level 4）演化框架。
+
+![低深度 IF-SNN 立体网络模型结构图](figures/snn_network_architecture.png)
+
+*图 1 低深度 IF-SNN 网络模型结构图：（a）UltraLight-N8192（1-Conv + 2-Step IF + FC，depth=4）；（b）LowDepth-N16384（2-Conv + 2-Step IF + FC，depth=7）*
 
 ![低深度 IF-SNN 模型结构与基于 OpenFHE CKKS 的密文推理全流程框架图](figures/snn_ckks_framework.png)
 
-*图 1 低深度 IF-SNN 网络模型结构（a）与基于 OpenFHE CKKS 的密文推理全流程框架（b）*
+*图 2 基于 OpenFHE CKKS 的密文推理全流程框架与层级演化图（N=8192，128-bit 安全）*
 
 ### 2.1 无泄漏 IF 神经元与短时间步设计
 
